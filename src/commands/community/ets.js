@@ -224,10 +224,13 @@ async function verifySpedvName(interaction) {
     return grantRoles(interaction, driver);
 }
 
+const { defineDeparture, executeDeparture } = require('../../utils/etsDeparture');
+
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('ets')
         .setDescription('ETS2/ATS- und SpedV-Funktionen')
+        .addSubcommand(defineDeparture)
         .addSubcommand(subcommand =>
             subcommand
                 .setName('link')
@@ -241,6 +244,7 @@ module.exports = {
         ),
 
     async execute(interaction) {
+        if (interaction.options.getSubcommand(false) === 'austritt') return executeDeparture(interaction);
         if (interaction.options.getSubcommand(false) === 'link') {
             return verifySpedvName(interaction);
         }

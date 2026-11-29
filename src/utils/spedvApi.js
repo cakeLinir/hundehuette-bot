@@ -92,8 +92,8 @@ function normalizeUser(raw) {
     };
 }
 
-async function fetchUsers() {
-    if (Date.now() - cache.at < CACHE_MS && cache.users.length) {
+async function fetchUsers({ fresh = false } = {}) {
+    if (!fresh && Date.now() - cache.at < CACHE_MS && cache.users.length) {
         return cache.users;
     }
 

@@ -83,6 +83,8 @@ function buildStatement({ store, month }) {
 function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = new Date() }) {
     const billingStartMonth = rules.billingStartDate.slice(0, 7);
     const linked = new Set([...linkedUserIds].map(String));
+    const departed = store.departedDriverIds();
+    const activeTasks = listedTasks.filter(task => !departed.has(String(task.userID)));
     const byId = new Map(listedTasks.map(task => [String(task.id), task]));
     const statement = buildStatement({ store, month });
     const items = [];
@@ -102,7 +104,7 @@ function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = 
     );
 
     // 2. Vollständigkeit: jeder in diesem Monat gestartete, abrechenbare Auftrag muss ausgewertet sein
-    const notEvaluated = listedTasks
+    const notEvaluated = activeTasks
         .filter(task =>
             isBillableState(task.state) &&
             startMonthOf(task) === month &&
@@ -121,7 +123,7 @@ function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = 
     );
 
     // 3. Noch nicht abgerechnete Aufträge, die in diesen Monat fallen könnten
-    const pending = listedTasks
+    const pending = activeTasks
         .filter(task => {
             if (!PENDING_STATES.includes(Number(task.state))) return false;
             const started = startMonthOf(task) ?? month;
@@ -147,6 +149,7 @@ function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = 
     // 4. Strafaufträge: Status und Vorläufigkeit
     const fineTasks = [];
     for (const driver of statement.drivers) {
+        if (departed.has(String(driver.spedvUserId))) continue;
         if (driver.spedvUserId === null || driver.fineEur <= 0) continue;
         for (const fine of store.listFines({ month, spedvUserId: driver.spedvUserId })) {
             fineTasks.push({ fine, driver });
@@ -226,7 +229,7 @@ function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = 
 
     // 6. Verknüpfung: ohne Discord-Konto ist kein Versand möglich
     const unlinked = statement.drivers
-        .filter(driver => driver.fineEur > 0 && !linked.has(String(driver.spedvUserId)))
+        .filter(driver => !departed.has(String(driver.spedvUserId)) && driver.fineEur > 0 && !linked.has(String(driver.spedvUserId)))
         .map(driver => ({ spedvUserId: driver.spedvUserId, spedvName: driver.spedvName, fineEur: driver.fineEur }));
 
     add(
@@ -308,7 +311,7 @@ function runClosingCheck({ store, listedTasks, linkedUserIds = [], month, now = 
 
     // Versandbereit: Monat zu, Strafe vorhanden, nichts blockiert, verknüpft, Status in Ordnung
     const readyDrivers = closed && !hasGlobalReview
-        ? statement.drivers
+        ? statement.drivers.filter(driver => !departed.has(String(driver.spedvUserId)))
             .filter(driver =>
                 driver.fineEur > 0 &&
                 driver.spedvUserId !== null &&

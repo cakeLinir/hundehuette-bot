@@ -16,6 +16,11 @@ function requireUserId(value) {
  * alle übrigen Strafen erlassen und offene Prüffälle geschlossen.
  */
 function createDepartureApi({ db, transaction, writeAudit }) {
+    // Der bestätigte Austritt ist bereits transaktional und dauerhaft im Audit gespeichert.
+    const departures = db.prepare("SELECT DISTINCT subject FROM audit WHERE action = 'driver_departed'");
+    const departureById = db.prepare("SELECT 1 FROM audit WHERE action = 'driver_departed' AND subject = ? LIMIT 1");
+    const departedDriverIds = () => new Set(departures.all().map(row => String(row.subject)));
+    const isDepartedDriver = id => id != null && !!departureById.get(String(id));
     const st = {
         openInvoices: db.prepare(`
             SELECT * FROM invoices
@@ -133,7 +138,7 @@ function createDepartureApi({ db, transaction, writeAudit }) {
         });
     }
 
-    return { previewDeparture, recordDeparture };
+    return { previewDeparture, recordDeparture, departedDriverIds, isDepartedDriver };
 }
 
 module.exports = { createDepartureApi, DEPARTURE_REASON };

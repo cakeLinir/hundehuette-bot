@@ -70,6 +70,7 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
 
     const listed = await client.fetchTasks();
     const byId = new Map(listed.map(task => [String(task.id), task]));
+    const departed = store.departedDriverIds();
     const known = store.knownFinalTaskIds();
 
     const report = {
@@ -98,6 +99,10 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
     // 1. Vorauswahl
     const candidates = [];
     for (const task of listed) {
+        if (departed.has(String(task.userID))) {
+            report.ignored.driver_departed = (report.ignored.driver_departed ?? 0) + 1;
+            continue;
+        }
         const startedMs = new Date(task.startTime).getTime();
         if (Number.isFinite(startedMs) && startedMs < cutoffMs) {
             report.skippedOld += 1;
@@ -166,6 +171,13 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
                 continue;
             }
 
+            // SpedV-Abfragen sind asynchron: ein Austritt kann währenddessen bestätigt worden sein.
+            // Zwischen dieser Prüfung und recordEvaluation gibt es im Bot kein await.
+            if (store.isDepartedDriver(listItem.userID) ||
+                (String(result.spedvUserId) !== String(listItem.userID) && store.isDepartedDriver(result.spedvUserId))) {
+                report.ignored.driver_departed = (report.ignored.driver_departed ?? 0) + 1;
+                continue;
+            }
             const saved = store.recordEvaluation(result, { actor });
             report.stored[saved.action] += 1;
             report.outcomes[result.outcome] += 1;
@@ -207,6 +219,7 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
 
     for (const month of months) {
         for (const row of store.summarizeMonth(month)) {
+            if (store.isDepartedDriver(row.spedv_user_id)) continue;
             if (!row.fines) continue;
 
             for (const fine of store.listFines({ month, spedvUserId: row.spedv_user_id })) {

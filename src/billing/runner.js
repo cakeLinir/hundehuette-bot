@@ -3,39 +3,14 @@
 const rules = require('./rules');
 const { StoreError } = require('./db');
 const {
-    OUTCOMES,
-    REASONS,
-    evaluateTask,
-    detectGame,
-    isBillableState,
-    stateName,
+    OUTCOMES, REASONS, evaluateTask, detectGame, isBillableState, stateName,
 } = require('./evaluate');
-const { berlinMonth, isMonthClosed, monthWindowMs } = require('./time');
+const { berlinMonth, isMonthClosed, monthWindowMs, monthsBetween } = require('./time');
 
 const STORABLE = [OUTCOMES.FINE, OUTCOMES.CLEAR, OUTCOMES.REVIEW];
 const MAX_REPORTED_OPEN_TASKS = 50;
-
 let running = false;
 
-function monthsBetween(first, last) {
-    const months = [];
-    let [year, month] = first.split('-').map(Number);
-
-    for (; ;) {
-        const key = `${year}-${String(month).padStart(2, '0')}`;
-        if (key > last) break;
-        months.push(key);
-        month += 1;
-        if (month > 12) {
-            month = 1;
-            year += 1;
-        }
-    }
-
-    return months;
-}
-
-/** Vorläufiger Monat für einen Auftrag, dessen Details nicht ladbar waren. */
 function provisionalMonth(listItem, currentMonth, billingStartMonth) {
     const start = new Date(listItem.startTime);
     const month = Number.isFinite(start.getTime()) ? berlinMonth(start) : currentMonth;
@@ -67,63 +42,50 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
     const billingStartMonth = rules.billingStartDate.slice(0, 7);
     const currentMonth = berlinMonth(at);
     const cutoffMs = monthWindowMs(billingStartMonth, lookbackDays).startMs;
-
     const listed = await client.fetchTasks();
     const byId = new Map(listed.map(task => [String(task.id), task]));
+    const membership = store.membershipSnapshot();
     const known = store.knownFinalTaskIds();
 
     const report = {
-        startedAt: startedAt.toISOString(),
-        finishedAt: null,
-        durationMs: 0,
-        listed: listed.length,
-        skippedOld: 0,
-        skippedKnown: 0,
-        deferred: 0,
-        evaluated: 0,
+        startedAt: startedAt.toISOString(), finishedAt: null, durationMs: 0,
+        listed: listed.length, skippedOld: 0, skippedKnown: 0, deferred: 0, evaluated: 0,
         stored: { inserted: 0, updated: 0, unchanged: 0 },
         outcomes: { fine: 0, clear: 0, review: 0 },
-        ignored: {},
-        newFines: [],
-        newReviews: [],
-        reopened: [],
-        staleInvoiced: [],
-        drafts: [],
-        dueReminders: [],
-        openTasks: [],
-        openTaskCount: 0,
-        errors: [],
+        ignored: {}, newFines: [], newReviews: [], reopened: [], staleInvoiced: [],
+        drafts: [], dueReminders: [], openTasks: [], openTaskCount: 0, errors: [],
+    };
+    const ignore = reason => {
+        report.ignored[reason] = (report.ignored[reason] ?? 0) + 1;
     };
 
-    // 1. Vorauswahl
     const candidates = [];
     for (const task of listed) {
+        if (!store.mayImportTrip(task.userID, task.startTime, membership)) {
+            ignore('driver_departed');
+            continue;
+        }
         const startedMs = new Date(task.startTime).getTime();
         if (Number.isFinite(startedMs) && startedMs < cutoffMs) {
             report.skippedOld += 1;
             continue;
         }
-
         if (!isBillableState(task.state)) {
             if (rules.openStates.includes(Number(task.state))) {
                 report.openTaskCount += 1;
                 if (report.openTasks.length < MAX_REPORTED_OPEN_TASKS) {
                     report.openTasks.push({
-                        taskId: String(task.id),
-                        state: Number(task.state),
-                        stateName: stateName(task.state),
-                        startTime: task.startTime ?? null,
+                        taskId: String(task.id), state: Number(task.state),
+                        stateName: stateName(task.state), startTime: task.startTime ?? null,
                     });
                 }
             }
             continue;
         }
-
         if (known.has(String(task.id))) {
             report.skippedKnown += 1;
             continue;
         }
-
         candidates.push(task);
     }
 
@@ -131,38 +93,38 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
     const batch = candidates.slice(0, maxEvaluations);
     report.deferred = candidates.length - batch.length;
 
-    // 2. Auswerten und speichern
     for (const listItem of batch) {
         const taskId = String(listItem.id);
-
         try {
-            let details = null;
+            let details;
             try {
                 details = await client.fetchTaskDetails(taskId);
             } catch {
-                details = null; // wird als Prüffall "Details nicht ladbar" ausgewertet
+                details = null;
             }
-
-            // Spiel aus der Währung der Liste; die Auswertung prüft es gegen die Details
             const game = detectGame(listItem);
-
             const result = await evaluateTask(
                 { listItem, details, loadDriveData: () => client.fetchDriveData(taskId) },
                 { speditionId, game }
             );
             report.evaluated += 1;
 
-            if (
-                result.outcome === OUTCOMES.REVIEW &&
+            if (result.outcome === OUTCOMES.REVIEW &&
                 result.reason === REASONS.DETAILS_UNAVAILABLE &&
-                result.billingMonth === null
-            ) {
-                // Fahrer und Monat sind aus der Liste bekannt: blockiert nur diesen Fahrer
+                result.billingMonth === null) {
                 result.billingMonth = provisionalMonth(listItem, currentMonth, billingStartMonth);
             }
 
             if (!STORABLE.includes(result.outcome)) {
-                report.ignored[result.outcome] = (report.ignored[result.outcome] ?? 0) + 1;
+                ignore(result.outcome);
+                continue;
+            }
+
+            // Ohne Snapshot: Austritt oder Wiedereintritt können während der
+            // asynchronen SpedV-Abfragen bestätigt worden sein.
+            if (!store.mayImportTrip(listItem.userID, listItem.startTime) ||
+                !store.mayImportTrip(result.spedvUserId, listItem.startTime)) {
+                ignore('driver_departed');
                 continue;
             }
 
@@ -170,125 +132,94 @@ async function execute({ client, store, speditionId, at, createDrafts, maxEvalua
             report.stored[saved.action] += 1;
             report.outcomes[result.outcome] += 1;
 
-            if (saved.action === 'inserted' || saved.action === 'updated') {
-                if (result.outcome === OUTCOMES.FINE) {
-                    report.newFines.push({
-                        taskId,
-                        visibleId: result.visibleId,
-                        spedvUserId: result.spedvUserId,
-                        spedvName: result.spedvName,
-                        billingMonth: result.billingMonth,
-                        game: result.game,
-                        unit: result.evidence.unit,
-                        maxSpeed: result.evidence.maxSpeed,
-                        maxVelocityKmh: result.evidence.maxVelocityKmh,
-                        fineEur: result.evidence.fineEur,
-                    });
-                } else if (result.outcome === OUTCOMES.REVIEW) {
-                    report.newReviews.push({
-                        taskId,
-                        visibleId: result.visibleId,
-                        spedvUserId: result.spedvUserId,
-                        spedvName: result.spedvName,
-                        billingMonth: result.billingMonth,
-                        game: result.game,
-                        reason: result.reason,
-                        message: result.message,
-                    });
-                }
+            if (saved.action !== 'inserted' && saved.action !== 'updated') continue;
+
+            if (result.outcome === OUTCOMES.FINE) {
+                report.newFines.push({
+                    taskId, visibleId: result.visibleId,
+                    spedvUserId: result.spedvUserId, spedvName: result.spedvName,
+                    billingMonth: result.billingMonth, game: result.game,
+                    unit: result.evidence.unit,
+                    maxSpeed: result.evidence.maxSpeed ?? result.evidence.maxVelocityKmh,
+                    maxVelocityKmh: result.evidence.maxVelocityKmh,
+                    fineEur: result.evidence.fineEur,
+                });
+            } else if (result.outcome === OUTCOMES.REVIEW) {
+                report.newReviews.push({
+                    taskId, visibleId: result.visibleId,
+                    spedvUserId: result.spedvUserId, spedvName: result.spedvName,
+                    billingMonth: result.billingMonth, game: result.game,
+                    reason: result.reason, message: result.message,
+                });
             }
         } catch (error) {
             report.errors.push({ taskId, message: error.message });
         }
     }
 
-    // 3. Statusprüfung: noch nicht abgerechnete Strafen müssen weiter abrechenbar sein
     const months = monthsBetween(billingStartMonth, currentMonth);
+    const latestMembership = store.membershipSnapshot();
 
     for (const month of months) {
         for (const row of store.summarizeMonth(month)) {
-            if (!row.fines) continue;
+            const user = row.spedv_user_id;
+            if (!row.fines || store.isDepartedDriver(user, latestMembership)) continue;
 
-            for (const fine of store.listFines({ month, spedvUserId: row.spedv_user_id })) {
+            for (const fine of store.listFines({ month, spedvUserId: user })) {
                 const current = byId.get(fine.task_id);
-                if (current && isBillableState(current.state)) continue;
+                // Historische, bereits gebuchte Fahrten früherer Mitgliedschaften
+                // sind kein neuer Prüffall. Fehlt der Listeneintrag, kann wenigstens
+                // ein Abschluss vor dem Wiedereintritt die alte Fahrt sicher belegen.
+                if (!store.mayImportTrip(
+                    user, current ? current.startTime : fine.completed_at, latestMembership
+                )) continue;
 
+                if (current && isBillableState(current.state)) continue;
                 const message = current
                     ? `Der Status ist jetzt ${stateName(current.state)}.`
                     : 'Der Auftrag ist in SpedV nicht mehr vorhanden.';
 
                 try {
                     const reopened = store.reopenTask({
-                        taskId: fine.task_id,
-                        reason: 'state_changed',
-                        message,
-                        actor,
+                        taskId: fine.task_id, reason: 'state_changed', message, actor,
                     });
                     if (reopened.action === 'reopened') {
                         report.reopened.push({
-                            taskId: fine.task_id,
-                            visibleId: fine.visible_id,
-                            spedvName: fine.spedv_name,
-                            message,
+                            taskId: fine.task_id, visibleId: fine.visible_id,
+                            spedvName: row.spedv_name, message,
                         });
                     }
                 } catch (error) {
                     if (!(error instanceof StoreError)) throw error;
-                    // Steckt schon in einer Rechnung: muss ein Mensch entscheiden
                     report.staleInvoiced.push({
-                        taskId: fine.task_id,
-                        visibleId: fine.visible_id,
-                        spedvName: fine.spedv_name,
-                        billingMonth: month,
-                        message,
+                        taskId: fine.task_id, visibleId: fine.visible_id,
+                        spedvName: row.spedv_name, billingMonth: month, message,
                     });
                 }
             }
         }
     }
 
-    // 4. Entwürfe für abgeschlossene Monate
     if (createDrafts) {
         for (const month of months) {
             if (!isMonthClosed(month, at)) continue;
             const draftBatch = store.createDraftsForMonth({ month, actor, now: at });
-            if (draftBatch.results.length > 0) report.drafts.push(summarizeBatch(draftBatch));
+            if (draftBatch.results.length) report.drafts.push(summarizeBatch(draftBatch));
         }
     }
 
-    // 5. Fällige Erinnerungen (der Versand folgt in der Discord-Schicht)
     report.dueReminders = store.listDueForReminder(at);
-
     const finishedAt = new Date();
     report.finishedAt = finishedAt.toISOString();
     report.durationMs = finishedAt - startedAt;
-
     return report;
 }
 
-/**
- * Ein kompletter Abrechnungslauf. Es läuft immer nur einer gleichzeitig.
- *
- * @param {object} options
- * @param {object} options.client       SpedV-Client (spedvClient.js)
- * @param {object} options.store        Speicher (store.js)
- * @param {string} options.speditionId  Unsere Speditions-ID
- * @param {Date}   [options.now]        Zeitpunkt (für Tests änderbar)
- * @param {boolean} [options.createDrafts] Entwürfe für abgeschlossene Monate erstellen
- * @param {number} [options.maxEvaluations] Obergrenze pro Lauf
- */
 async function runBilling({
-    client,
-    store,
-    speditionId,
-    now = new Date(),
-    createDrafts = true,
-    maxEvaluations = 200,
-    lookbackDays = rules.defaultLookbackDays,
-    actor = 'system',
+    client, store, speditionId, now = new Date(), createDrafts = true,
+    maxEvaluations = 200, lookbackDays = rules.defaultLookbackDays, actor = 'system',
 }) {
     if (running) return { skipped: 'Ein Abrechnungslauf ist bereits aktiv.' };
-
     const at = now instanceof Date ? now : new Date(now);
     if (!Number.isFinite(at.getTime())) throw new TypeError('Ungültiger Zeitpunkt.');
 

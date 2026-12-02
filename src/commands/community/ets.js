@@ -2,252 +2,299 @@
 
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const { createEmbed, createErrorEmbed } = require('../../utils/embedBuilder');
-const { isModuleEnabled } = require('../../utils/moduleManager');
-const logger = require('../../utils/logger');
-const {
-    fetchUsers,
-    findDriver,
-    isRankAllowed,
-    fetchAboutMe,
-    getLinkRecord,
-    getLinkRecordBySpedvUserId,
-    setLink,
-} = require('../../utils/spedvApi');
-const {
-    getPending,
-    createPending,
-    clearPending,
-    codeInText,
-    TTL_MS,
-} = require('../../utils/etsVerification');
-const { applyRoles } = require('../../utils/spedvRoleSync');
+const { defineDeparture, executeDeparture } = require('../../utils/etsDeparture');
 
 const COOLDOWN_MS = 15_000;
-const lastUse = new Map();
-
 const norm = value => String(value ?? '').trim().toLowerCase();
 
-const fail = (interaction, text) =>
-    interaction.editReply({ embeds: [createErrorEmbed(text)] });
+function productionDependencies() {
+    // Erst beim Aufruf laden. Tests benötigen weder echte Links noch Pending-Dateien.
+    return {
+        api: require('../../utils/spedvApi'),
+        verification: require('../../utils/etsVerification'),
+        applyRoles: require('../../utils/spedvRoleSync').applyRoles,
+        isModuleEnabled: require('../../utils/moduleManager').isModuleEnabled,
+        getBillingContext: require('../../billing/context').getBillingContext,
+        logger: require('../../utils/logger'),
+        env: process.env,
+        now: () => new Date(),
+    };
+}
 
-async function grantRoles(interaction, driver, { alreadyLinked = false } = {}) {
-    try {
-        const result = await applyRoles(
-            interaction.member,
-            driver,
-            'ETS2/ATS: SpedV-Rang geprüft'
-        );
+function createLinkHandler(deps) {
+    const {
+        api, verification, applyRoles, isModuleEnabled,
+        getBillingContext, logger, env, now,
+    } = deps;
 
-        if (result.skipped) {
-            // Konfigurationsdetails nur ins Log, nicht an den Nutzer
-            logger.warn(`ETS: Rollen für ${driver.userName} nicht gesetzt: ${result.reason}`);
-            return fail(
-                interaction,
-                'Deine Verknüpfung ist gespeichert, aber für deinen Rang ist noch keine Rolle eingerichtet. Bitte melde dich bei der Geschäftsführung.'
-            );
+    const lastUse = new Map();
+
+    function fail(interaction, text) {
+        return interaction.editReply({ embeds: [createErrorEmbed(text)] });
+    }
+
+    function billingStore() {
+        if (env.BILLING_ENABLED !== 'true') return null;
+
+        const ctx = getBillingContext();
+        if (!ctx.enabled || !ctx.store ||
+            typeof ctx.store.isDepartedDriver !== 'function' ||
+            typeof ctx.store.recordReentry !== 'function') {
+            throw new Error('Abrechnung aktiviert, Wiedereintrittsspeicher nicht verfügbar.');
+        }
+        return ctx.store;
+    }
+
+    function readIdentity(driver, discordId) {
+        const id = String(driver.id);
+        const byName = api.getLinkRecord(driver.userName);
+        const byId = api.getLinkRecordBySpedvUserId(id);
+
+        if ([byName, byId].some(link => link && link.discordId !== discordId)) {
+            return { error: 'Dieses SpedV-Konto ist mit einem anderen Discord-Konto verknüpft.' };
+        }
+        if (byName?.spedvUserId && byName.spedvUserId !== id) {
+            return { error: 'Dieser Name gehört laut Verknüpfung zu einer anderen SpedV-ID. Bitte melde dich bei der Geschäftsführung.' };
         }
 
-        const changed = result.added + result.removed > 0;
-        const text = changed
-            ? `Deine Rollen sind aktualisiert, **${driver.userName}** (${driver.rank?.name}).`
-            : `Alles aktuell, **${driver.userName}** (${driver.rank?.name}).`;
+        return {
+            linked: byName?.verified === true &&
+                byName.spedvUserId === id &&
+                byId?.verified === true &&
+                byId.discordId === discordId,
+        };
+    }
+
+    async function lookup(name) {
+        // Keine Freischaltung anhand der bis zu 60 Sekunden alten Sync-Liste.
+        const users = await api.fetchUsers({ fresh: true });
+        return api.findDriver(users, [name]);
+    }
+
+    function confirmedMember(driver) {
+        return driver?.inSped === true &&
+            Boolean(env.SPEDV_SPEDITION_ID) &&
+            String(driver.spedition?.id) === String(env.SPEDV_SPEDITION_ID);
+    }
+
+    async function finish(interaction, driver, linked, reentry) {
+        const extra = reentry?.updated
+            ? `\nWiedereintritt bestätigt. Für die Abrechnung zählen Fahrten ab <t:${Math.floor(Date.parse(reentry.effectiveAt) / 1000)}:F>.`
+            : '';
+
+        let result;
+        try {
+            result = await applyRoles(interaction.member, driver, 'ETS2/ATS: SpedV-Rang geprüft');
+        } catch (error) {
+            logger.error('ETS: Rollenvergabe fehlgeschlagen', error);
+            return fail(interaction,
+                'Deine Verknüpfung ist gespeichert. Der Bot konnte deine Rollen nicht setzen. Bitte melde dich beim Team.' + extra);
+        }
+
+        if (result.skipped) {
+            logger.warn(`ETS: Rollen für ${driver.userName} nicht gesetzt: ${result.reason}`);
+            return fail(interaction,
+                'Deine Verknüpfung ist gespeichert, aber die Rollen konnten nicht abgeglichen werden. Bitte melde dich bei der Geschäftsführung.' + extra);
+        }
+
+        const title = reentry?.updated
+            ? '🚛 Willkommen zurück!'
+            : linked ? '✅ Bereits verknüpft' : '🚚 Willkommen im Fuhrpark!';
+        const status = result.added + result.removed > 0
+            ? 'Deine Rollen sind aktualisiert' : 'Alles aktuell';
 
         return interaction.editReply({
-            embeds: [createEmbed(
-                'success',
-                alreadyLinked ? '✅ Bereits verknüpft' : '🚚 Willkommen im Fuhrpark!',
-                text
-            )],
+            embeds: [createEmbed('success', title,
+                `${status}, **${driver.userName}** (${driver.rank?.name}).${extra}`)],
         });
-    } catch (error) {
-        logger.error('ETS: Rollen konnten nicht vergeben werden', error);
-        return fail(
-            interaction,
-            'Ich darf die Rollen nicht vergeben. Das Team muss meine Bot-Rolle über die ETS2/ATS- und Rang-Rollen schieben.'
-        );
     }
+
+    return async function verifySpedvName(interaction) {
+        const guildId = interaction.guild?.id;
+        if (!guildId || (env.GUILD_ID && guildId !== env.GUILD_ID) ||
+            !isModuleEnabled(guildId, 'ets')) {
+            return interaction.reply({
+                embeds: [createErrorEmbed('Das ETS2/ATS-Modul ist hier nicht verfügbar.')],
+                flags: MessageFlags.Ephemeral,
+            });
+        }
+
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        if (!env.SPEDV_API_KEY || !env.ETS_ROLE_ID || !env.ETS_ALLOWED_RANKS) {
+            return fail(interaction, 'Das Modul ist noch nicht vollständig eingerichtet. Bitte melde dich beim Team.');
+        }
+
+        const discordId = interaction.user.id;
+        const time = now().getTime();
+        const previous = lastUse.get(discordId);
+        if (previous !== undefined && time - previous < COOLDOWN_MS) {
+            return fail(interaction, 'Bitte warte ein paar Sekunden, bevor du den Befehl erneut nutzt.');
+        }
+        lastUse.set(discordId, time);
+
+        const name = interaction.options.getString('spedv-name', true).trim();
+        if (!name) return fail(interaction, 'Bitte gib deinen exakten SpedV-Namen an.');
+
+        let driver;
+        try {
+            driver = await lookup(name);
+        } catch (error) {
+            logger.error('ETS: SpedV-Fahrerliste nicht erreichbar', error);
+            return fail(interaction, 'SpedV ist gerade nicht erreichbar. Versuch es später nochmal.');
+        }
+
+        if (!driver) {
+            return fail(interaction, 'Ich finde diesen Namen nicht in unserer Spedition. Prüfe die Schreibweise und deine Mitgliedschaft.');
+        }
+        if (!api.isRankAllowed(driver)) {
+            return fail(interaction, 'Dein Rang ist noch nicht freigeschaltet. Du brauchst mindestens **Fahrer auf Probe**.');
+        }
+
+        const id = String(driver.id ?? '').trim();
+        if (!/^\d+$/.test(id)) {
+            return fail(interaction, 'Die SpedV-ID ist ungültig. Eine sichere Zuordnung ist nicht möglich.');
+        }
+
+        let store;
+        let departed;
+        let identity;
+        try {
+            store = billingStore();
+            departed = store?.isDepartedDriver(id) === true;
+            identity = readIdentity(driver, discordId);
+        } catch (error) {
+            logger.error('ETS: Verknüpfung oder Mitgliedschaftsstatus nicht lesbar', error);
+            return fail(interaction, 'Dein Status konnte nicht sicher geprüft werden. Bitte später erneut versuchen.');
+        }
+
+        if (identity.error) return fail(interaction, identity.error);
+        if (departed && !confirmedMember(driver)) {
+            return fail(interaction, 'SpedV bestätigt deine aktive HKC-Mitgliedschaft noch nicht. Der Wiedereintritt wurde nicht gebucht.');
+        }
+
+        // Normaler Rollenabgleich. Bei gespeichertem Austritt ausdrücklich NICHT
+        // abkürzen – auch dann nicht, wenn nach einem Teilfehler noch ein Link besteht.
+        if (identity.linked && !departed) {
+            return finish(interaction, driver, true, null);
+        }
+
+        const pending = verification.getPending(discordId);
+        if (!pending || String(pending.spedvUserId) !== id ||
+            norm(pending.spedvName) !== norm(driver.userName)) {
+            verification.clearPending(discordId);
+            const created = verification.createPending(discordId, driver.userName, id);
+            return interaction.editReply({
+                embeds: [createEmbed('info', '🔐 SpedV-Profil bestätigen',
+                    `1. Trage diesen Code in SpedV unter **Über mich** ein: **\`${created.code}\`**\n` +
+                    `2. Speichere dein Profil.\n` +
+                    `3. Führe **/ets link** mit demselben Namen erneut aus.\n\n` +
+                    `Der Code ist ${verification.TTL_MS / 60_000} Minuten gültig.`)],
+            });
+        }
+
+        let profile;
+        try {
+            profile = await api.fetchAboutMe(id);
+        } catch (error) {
+            logger.error('ETS: Profil nicht lesbar', error);
+            return fail(interaction, 'Dein SpedV-Profil ist gerade nicht erreichbar. Versuch es später nochmal.');
+        }
+
+        if (!verification.codeInText(profile, pending.code)) {
+            return fail(interaction,
+                `Ich finde den Code noch nicht. Speichere **\`${pending.code}\`** unter **Über mich** und nutze erneut **/ets link**.`);
+        }
+
+        // Vor der verbindlichen Buchung nochmals frisch prüfen. Ein API-Fehler,
+        // Rangwechsel oder anderer Fahrer unter demselben Namen darf nicht genügen.
+        try {
+            driver = await lookup(name);
+        } catch (error) {
+            logger.error('ETS: abschließende Mitgliedschaftsprüfung fehlgeschlagen', error);
+            return fail(interaction, 'Die abschließende SpedV-Prüfung ist fehlgeschlagen. Es wurde kein Wiedereintritt gebucht.');
+        }
+
+        if (!driver || String(driver.id) !== id || !api.isRankAllowed(driver)) {
+            return fail(interaction, 'Mitgliedschaft, Konto oder Rang haben sich geändert. Bitte prüfe deinen SpedV-Status.');
+        }
+
+        let linkSaved = false;
+        let reentry = null;
+        try {
+            // getPending prüft auch den Ablaufzeitpunkt. Nach den API-Aufrufen
+            // darf kein inzwischen abgelaufener oder ersetzter Code verwendet werden.
+            const current = verification.getPending(discordId);
+            if (!current || current.code !== pending.code || String(current.spedvUserId) !== id ||
+                norm(current.spedvName) !== norm(driver.userName)) {
+                return fail(interaction, 'Der Code ist abgelaufen oder wurde ersetzt. Bitte starte **/ets link** erneut.');
+            }
+
+            identity = readIdentity(driver, discordId);
+            if (identity.error) return fail(interaction, identity.error);
+
+            departed = store?.isDepartedDriver(id) === true;
+            if (departed && !confirmedMember(driver)) {
+                return fail(interaction, 'Aktive HKC-Mitgliedschaft nicht bestätigt. Es wurde kein Wiedereintritt gebucht.');
+            }
+
+            // Kein await zwischen letzter Prüfung, Link und SQLite-Buchung.
+            // Die JSON-Datei und SQLite sind trotzdem keine gemeinsame Transaktion.
+            api.setLink(driver.userName, discordId, id);
+            linkSaved = true;
+
+            if (departed) {
+                reentry = store.recordReentry({
+                    spedvUserId: id,
+                    actor: discordId,
+                    now: now(),
+                });
+            }
+        } catch (error) {
+            logger.error('ETS: Verifizierung nicht abgeschlossen', error);
+            return fail(interaction, linkSaved
+                ? 'Dein Konto ist verknüpft, aber der Wiedereintritt wurde nicht abgeschlossen. Bitte nutze **/ets link** erneut. Die Rollen wurden durch diesen Aufruf nicht verändert.'
+                : 'Die Verknüpfung konnte nicht sicher gespeichert werden. Bitte melde dich beim Team.');
+        }
+
+        try {
+            verification.clearPending(discordId);
+        } catch (error) {
+            // Zuordnung und gegebenenfalls Wiedereintritt sind bereits gespeichert.
+            logger.error('ETS: verwendeter Profilcode konnte nicht aufgeräumt werden', error);
+        }
+
+        return finish(interaction, driver, identity.linked, reentry);
+    };
 }
 
-async function verifySpedvName(interaction) {
-    const guildId = interaction.guild.id;
-
-    if (!isModuleEnabled(guildId, 'ets')) {
-        return interaction.reply({
-            embeds: [createErrorEmbed('Das ETS2/ATS-Modul ist auf diesem Server deaktiviert!')],
-            flags: MessageFlags.Ephemeral,
-        });
-    }
-
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-    const { SPEDV_API_KEY, ETS_ROLE_ID, ETS_ALLOWED_RANKS } = process.env;
-    if (!SPEDV_API_KEY || !ETS_ROLE_ID || !ETS_ALLOWED_RANKS) {
-        logger.warn('ETS: SPEDV_API_KEY, ETS_ROLE_ID oder ETS_ALLOWED_RANKS fehlt in der .env');
-        return fail(
-            interaction,
-            'Das Modul ist noch nicht fertig eingerichtet. Bitte melde dich beim Team.'
-        );
-    }
-
-    const last = lastUse.get(interaction.user.id);
-    if (last && Date.now() - last < COOLDOWN_MS) {
-        return fail(interaction, 'Bitte warte ein paar Sekunden, bevor du den Befehl erneut nutzt.');
-    }
-    lastUse.set(interaction.user.id, Date.now());
-
-    const givenName = interaction.options.getString('spedv-name', true).trim();
-    if (!givenName) {
-        return fail(interaction, 'Bitte gib deinen SpedV-Namen an.');
-    }
-
-    let driver;
-    try {
-        driver = findDriver(await fetchUsers(), [givenName]);
-    } catch (error) {
-        logger.error('ETS: SpedV-Abfrage fehlgeschlagen', error);
-        return fail(interaction, 'SpedV ist gerade nicht erreichbar. Versuch es später nochmal.');
-    }
-
-    if (!driver) {
-        return fail(
-            interaction,
-            'Ich finde diesen Namen nicht in unserer Spedition. Prüfe die Schreibweise deines SpedV-Namens und versuche es erneut.'
-        );
-    }
-
-    if (!isRankAllowed(driver)) {
-        return fail(
-            interaction,
-            'Dein Rang reicht noch nicht aus. Du brauchst mindestens **Fahrer auf Probe**.'
-        );
-    }
-
-    const driverSpedvId = String(driver.id ?? '').trim();
-    if (!/^\d+$/.test(driverSpedvId)) {
-        return fail(
-            interaction,
-            'Die SpedV-Nutzer-ID ist ungültig. Eine sichere Verknüpfung ist nicht möglich.'
-        );
-    }
-
-    let existingByName;
-    let existingById;
-    try {
-        existingByName = getLinkRecord(driver.userName);
-        existingById = getLinkRecordBySpedvUserId(driverSpedvId);
-    } catch (error) {
-        logger.error('ETS: Bestehende SpedV-Verknüpfungen konnten nicht eindeutig gelesen werden', error);
-        return fail(
-            interaction,
-            'Deine bestehende SpedV-Verknüpfung ist nicht eindeutig. Bitte wende dich an die Geschäftsführung.'
-        );
-    }
-
-    if (existingByName && existingByName.discordId !== interaction.user.id) {
-        return fail(interaction, 'Dieser SpedV-Name ist bereits mit einem anderen Discord-Konto verknüpft.');
-    }
-
-    if (existingById && existingById.discordId !== interaction.user.id) {
-        return fail(interaction, 'Dieses SpedV-Konto ist bereits mit einem anderen Discord-Konto verknüpft.');
-    }
-
-    if (
-        existingByName?.spedvUserId &&
-        existingByName.spedvUserId !== driverSpedvId
-    ) {
-        return fail(
-            interaction,
-            'Der SpedV-Name ist bereits einer anderen SpedV-Nutzer-ID zugeordnet. Eine automatische Änderung ist nicht möglich.'
-        );
-    }
-
-    // Bereits verifiziert: nur Rollen abgleichen
-    if (
-        existingByName?.verified &&
-        existingByName.discordId === interaction.user.id &&
-        existingByName.spedvUserId === driverSpedvId
-    ) {
-        return grantRoles(interaction, driver, { alreadyLinked: true });
-    }
-
-    const pending = getPending(interaction.user.id);
-    const pendingMatchesDriver =
-        pending &&
-        String(pending.spedvUserId) === driverSpedvId &&
-        norm(pending.spedvName) === norm(driver.userName);
-
-    if (!pendingMatchesDriver) {
-        clearPending(interaction.user.id);
-        const created = createPending(interaction.user.id, driver.userName, driverSpedvId);
-
-        return interaction.editReply({
-            embeds: [createEmbed(
-                'info',
-                '🔐 Kurze Bestätigung nötig',
-                'Damit niemand deinen Namen missbraucht, bestätige bitte dein SpedV-Profil:\n\n' +
-                `1. Trage diesen Code in SpedV im Profil unter **Über mich** ein:\n**\`${created.code}\`**\n` +
-                '2. Speichere das Profil.\n' +
-                '3. Führe danach erneut **/ets link** aus und gib denselben SpedV-Namen an.\n\n' +
-                `Der Code ist ${TTL_MS / 60_000} Minuten gültig. Nach der Bestätigung kannst du ihn wieder löschen.`
-            )],
-        });
-    }
-
-    let aboutMe;
-    try {
-        aboutMe = await fetchAboutMe(driverSpedvId);
-    } catch (error) {
-        logger.error('ETS: Profil konnte nicht gelesen werden', error);
-        return fail(interaction, 'SpedV ist gerade nicht erreichbar. Versuch es später nochmal.');
-    }
-
-    if (!codeInText(aboutMe, pending.code)) {
-        return fail(
-            interaction,
-            'Ich finde den Code noch nicht in deinem Profil.\n' +
-            `Trage **\`${pending.code}\`** unter **Über mich** ein, speichere und führe **/ets link** mit deinem SpedV-Namen erneut aus.`
-        );
-    }
-
-    clearPending(interaction.user.id);
-
-    try {
-        setLink(driver.userName, interaction.user.id, driverSpedvId);
-    } catch (error) {
-        logger.error('ETS: Verknüpfung konnte nicht gespeichert werden', error);
-        return fail(
-            interaction,
-            'Die Verknüpfung konnte nicht gespeichert werden. Möglicherweise ist dein SpedV-Konto bereits mit einem anderen Discord-Konto verknüpft. Bitte melde dich bei der Geschäftsführung.'
-        );
-    }
-
-    return grantRoles(interaction, driver);
-}
+let liveHandler;
 
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('ets')
         .setDescription('ETS2/ATS- und SpedV-Funktionen')
-        .addSubcommand(subcommand =>
-            subcommand
-                .setName('link')
-                .setDescription('Verknüpfe deinen Discord-Account mit SpedV')
-                .addStringOption(option =>
-                    option
-                        .setName('spedv-name')
-                        .setDescription('Dein exakter SpedV-Name')
-                        .setRequired(true)
-                )
-        ),
+        .addSubcommand(defineDeparture)
+        .addSubcommand(sub => sub
+            .setName('link')
+            .setDescription('Verknüpfe deinen Discord-Account mit SpedV')
+            .addStringOption(option => option
+                .setName('spedv-name')
+                .setDescription('Dein exakter SpedV-Name')
+                .setRequired(true))),
 
     async execute(interaction) {
-        if (interaction.options.getSubcommand(false) === 'link') {
-            return verifySpedvName(interaction);
+        const sub = interaction.options.getSubcommand(false);
+        if (sub === 'austritt') return executeDeparture(interaction);
+        if (sub === 'link') {
+            liveHandler ??= createLinkHandler(productionDependencies());
+            return liveHandler(interaction);
         }
-
         return interaction.reply({
             embeds: [createErrorEmbed('Dieser ETS-Befehl ist nicht bekannt.')],
             flags: MessageFlags.Ephemeral,
         });
     },
+
+    createLinkHandler,
 };

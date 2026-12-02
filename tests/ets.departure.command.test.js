@@ -1,0 +1,13 @@
+'use strict';
+const test=require('node:test'), assert=require('node:assert/strict');
+const { executeDeparture }=require('../src/utils/etsDeparture');
+class Button {setCustomId(){return this;} setLabel(){return this;} setStyle(){return this;} addComponents(){return this;}}
+for(const mode of ['erfolg','buchhaltung','abbruch','fremd','timeout','wieder aktiv','rolle weg','rollenfehler','speicherfehler','ohne ID']) test(`Austritt: ${mode}`, async t=>{
+ const old=[process.env.GUILD_ID,process.env.ETS_ROLE_ID]; t.after(()=>['GUILD_ID','ETS_ROLE_ID'].forEach((k,n)=>{if(old[n]===undefined) delete process.env[k];else process.env[k]=old[n];})); process.env.GUILD_ID='g';process.env.ETS_ROLE_ID='cargo';
+ const actions=[];let calls=0,confirmed=false;
+ const link={spedvUserId:'22',spedvName:'Test',discordId:'target',verified:mode!=='ohne ID'};
+ const p={openInvoices:[],openReviews:[],uninvoicedFines:[],paid:{count:1}};
+ const client={api:{getLinkRecord:()=>link,getLinkRecordBySpedvUserId:()=>link,getSpedvLinksByDiscordId:()=>[link],removeLink:()=>{actions.push('unlink');return link;}, fetchUsers:async({fresh})=>{assert.equal(fresh,true); const rows=[{id:'1',userName:'Andere',spedition:{id:'42'}}];if(++calls===2&&mode==='wieder aktiv') rows.push({id:'22',userName:'Test',spedition:{id:'42'}});return rows;}},EXCEPTION_KEYS:['gf','stv'],roleIds:(_,keys)=>keys, isModuleEnabled:()=>true,allRankRoleIds:()=>[],getBillingContext:()=>({enabled:true,speditionId:'42',config:{reportChannelId:'intern'},store:{previewDeparture:()=>p, recordDeparture:()=>{ if(mode==='speicherfehler')throw Error('Test'); actions.push('billing');return {voided:[],waived:[],dismissed:[]};}}}), MessageFlags:{Ephemeral:64},ActionRowBuilder:Button,ButtonBuilder:Button,ButtonStyle:{},logger:{warn(){}}};
+ const i={id:'int',user:{id:'actor'},guild:{id:'g',members:{fetch:async({user})=>user==='actor'?{roles:{cache:new Set(mode==='buchhaltung'||(confirmed&&mode==='rolle weg')?[]:['stv'])}}:{roles:{cache:new Set(['cargo']),remove:async()=>{if(mode==='rollenfehler')throw Error('Test');actions.push('role');}}}},channels:{fetch:async()=>({isTextBased:()=>true,send:async()=>actions.push('log')})}},options:{getString:()=>'Test'}, deferReply:async()=>{},editReply:async()=>({awaitMessageComponent:async({filter})=>{ const b={user:{id:mode==='fremd'?'other':'actor'},customId:`ets-exit-${mode==='abbruch'?'n':'y'}-int`,deferUpdate:async()=>{confirmed=true;}};if(mode==='timeout'||!filter(b))throw Error('Zeit');return b;}})};
+ await executeDeparture(i,client);assert.deepEqual(actions,mode==='erfolg'?['billing','role','unlink','log']:mode==='rollenfehler'?['billing']:[]);
+});
